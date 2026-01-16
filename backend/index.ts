@@ -4,6 +4,8 @@ import { swagger } from "@elysiajs/swagger";
 import { prisma } from "./src/prisma";
 import { generateSchedule } from "./src/scheduler";
 import { renderTimetablePdf, type TimetableDay, type TimetableEvent } from "./src/pdf";
+import { authenticateUser, signJWT, verifyJWT, hashPassword, type UserPayload, type UserRole } from "./src/auth";
+import * as XLSX from "xlsx";
 
 function toAsciiFilename(input: string) {
   // Keep it HTTP-header-safe (ASCII). Replace Turkish chars and strip others.
@@ -41,6 +43,30 @@ function contentDispositionAttachment(filenameUtf8: string) {
   return `attachment; filename="${ascii}"; filename*=UTF-8''${encoded}`;
 }
 
+// Helper function for role-based authorization
+function requireAuth(allowedRoles: UserRole[]) {
+  return ({ user, set }: { user: UserPayload | null; set: any }) => {
+    if (!user) {
+      set.status = 401;
+      return { ok: false, error: "Giriş gerekli" };
+    }
+    if (!allowedRoles.includes(user.role)) {
+      set.status = 403;
+      return { ok: false, error: "Bu işlem için yetkiniz yok" };
+    }
+  };
+}
+
+// Helper function to check department authority can only access their department
+function requireDepartmentAccess(user: UserPayload | null, departmentId: string | undefined) {
+  if (!user) return false;
+  if (user.role === "ADMIN") return true;
+  if (user.role === "DEPARTMENT_AUTHORITY") {
+    return user.departmentId === departmentId;
+  }
+  return false;
+}
+
 const app = new Elysia()
   .use(
     cors({
@@ -58,46 +84,127 @@ const app = new Elysia()
   )
   .get("/health", () => ({ ok: true }))
 
-  // Departments
-  .get("/api/departments", async () =>
-    prisma.department.findMany({ orderBy: { name: "asc" } })
+  // Auth endpoints
+  .post(
+    "/api/auth/login",
+    async ({ body, set }) => {
+      const user = await authenticateUser(body.email, body.password);
+      if (!user) {
+        set.status = 401;
+        return { ok: false, error: "Geçersiz email veya şifre" };
+      }
+      const token = await signJWT(user);
+      return { ok: true, token, user };
+    },
+    { body: t.Object({ email: t.String(), password: t.String() }) }
   )
+  .get("/api/auth/me", async ({ headers, set }) => {
+    const authHeader = headers.authorization;
+    if (!authHeader?.startsWith("Bearer ")) {
+      set.status = 401;
+      return { ok: false, error: "Token gerekli" };
+    }
+    const token = authHeader.substring(7);
+    const payload = await verifyJWT(token);
+    if (!payload) {
+      set.status = 401;
+      return { ok: false, error: "Geçersiz token" };
+    }
+    const user = await prisma.user.findUnique({
+      where: { id: payload.id },
+      include: { department: true },
+    });
+    if (!user) {
+      set.status = 401;
+      return { ok: false, error: "Kullanıcı bulunamadı" };
+    }
+    return {
+      ok: true,
+      user: {
+        id: user.id,
+        email: user.email,
+        name: user.name,
+        role: user.role,
+        departmentId: user.departmentId,
+      },
+    };
+  })
+
+  // Auth middleware
+  .derive(async ({ headers }): Promise<{ user: UserPayload | null }> => {
+    const authHeader = headers.authorization;
+    if (!authHeader?.startsWith("Bearer ")) {
+      return { user: null };
+    }
+    const token = authHeader.substring(7);
+    const payload = await verifyJWT(token);
+    return { user: payload };
+  })
+
+  // Departments - View: all authenticated, Create/Update/Delete: ADMIN only
+  .get("/api/departments", async ({ user }) => {
+    if (!user) {
+      return prisma.department.findMany({ orderBy: { name: "asc" } });
+    }
+    // All authenticated users can view
+    return prisma.department.findMany({ orderBy: { name: "asc" } });
+  })
   .post(
     "/api/departments",
-    async ({ body }) => prisma.department.create({ data: body }),
+    async ({ body, user, set }) => {
+      const check = requireAuth(["ADMIN"])({ user, set });
+      if (check) return check;
+      return prisma.department.create({ data: body });
+    },
     { body: t.Object({ name: t.String({ minLength: 1 }) }) }
   )
   .put(
     "/api/departments/:id",
-    async ({ params, body }) =>
-      prisma.department.update({ where: { id: params.id }, data: body }),
+    async ({ params, body, user, set }) => {
+      const check = requireAuth(["ADMIN"])({ user, set });
+      if (check) return check;
+      return prisma.department.update({ where: { id: params.id }, data: body });
+    },
     { body: t.Object({ name: t.String({ minLength: 1 }) }) }
   )
-  .delete("/api/departments/:id", async ({ params }) =>
-    prisma.department.delete({ where: { id: params.id } })
-  )
+  .delete("/api/departments/:id", async ({ params, user, set }) => {
+    const check = requireAuth(["ADMIN"])({ user, set });
+    if (check) return check;
+    return prisma.department.delete({ where: { id: params.id } });
+  })
 
-  // Rooms
-  .get("/api/rooms", async () =>
-    prisma.room.findMany({ orderBy: { name: "asc" } })
-  )
+  // Rooms - View: all authenticated, Create/Update/Delete: ADMIN only
+  .get("/api/rooms", async ({ user }) => {
+    // All authenticated users can view
+    return prisma.room.findMany({ orderBy: { name: "asc" } });
+  })
   .post(
     "/api/rooms",
-    async ({ body }) => prisma.room.create({ data: body }),
+    async ({ body, user, set }) => {
+      const check = requireAuth(["ADMIN"])({ user, set });
+      if (check) return check;
+      return prisma.room.create({ data: body });
+    },
     { body: t.Object({ name: t.String({ minLength: 1 }), capacity: t.Number() }) }
   )
   .put(
     "/api/rooms/:id",
-    async ({ params, body }) =>
-      prisma.room.update({ where: { id: params.id }, data: body }),
+    async ({ params, body, user, set }) => {
+      const check = requireAuth(["ADMIN"])({ user, set });
+      if (check) return check;
+      return prisma.room.update({ where: { id: params.id }, data: body });
+    },
     { body: t.Object({ name: t.String({ minLength: 1 }), capacity: t.Number() }) }
   )
-  .delete("/api/rooms/:id", async ({ params }) =>
-    prisma.room.delete({ where: { id: params.id } })
-  )
+  .delete("/api/rooms/:id", async ({ params, user, set }) => {
+    const check = requireAuth(["ADMIN"])({ user, set });
+    if (check) return check;
+    return prisma.room.delete({ where: { id: params.id } });
+  })
 
-  // Teachers (+ availability)
-  .get("/api/teachers", async () => {
+  // Teachers (+ availability) - View: all authenticated, Create/Update/Delete: ADMIN, DEPARTMENT_AUTHORITY
+  .get("/api/teachers", async ({ user }) => {
+    // All authenticated users can view
     const teachers = await prisma.teacher.findMany({
       orderBy: { name: "asc" },
       include: { availability: true },
@@ -110,15 +217,18 @@ const app = new Elysia()
   })
   .post(
     "/api/teachers",
-    async ({ body }) =>
-      prisma.teacher.create({
+    async ({ body, user, set }) => {
+      const check = requireAuth(["ADMIN", "DEPARTMENT_AUTHORITY"])({ user, set });
+      if (check) return check;
+      return prisma.teacher.create({
         data: {
           name: body.name,
           availability: {
             create: body.availableDays.map((d) => ({ dayOfWeek: d })),
           },
         },
-      }),
+      });
+    },
     {
       body: t.Object({
         name: t.String({ minLength: 1 }),
@@ -128,8 +238,10 @@ const app = new Elysia()
   )
   .put(
     "/api/teachers/:id",
-    async ({ params, body }) =>
-      prisma.teacher.update({
+    async ({ params, body, user, set }) => {
+      const check = requireAuth(["ADMIN", "DEPARTMENT_AUTHORITY"])({ user, set });
+      if (check) return check;
+      return prisma.teacher.update({
         where: { id: params.id },
         data: {
           name: body.name,
@@ -138,7 +250,8 @@ const app = new Elysia()
             create: body.availableDays.map((d) => ({ dayOfWeek: d })),
           },
         },
-      }),
+      });
+    },
     {
       body: t.Object({
         name: t.String({ minLength: 1 }),
@@ -146,20 +259,32 @@ const app = new Elysia()
       }),
     }
   )
-  .delete("/api/teachers/:id", async ({ params }) =>
-    prisma.teacher.delete({ where: { id: params.id } })
-  )
+  .delete("/api/teachers/:id", async ({ params, user, set }) => {
+    const check = requireAuth(["ADMIN", "DEPARTMENT_AUTHORITY"])({ user, set });
+    if (check) return check;
+    return prisma.teacher.delete({ where: { id: params.id } });
+  })
 
-  // Courses
-  .get("/api/courses", async () =>
-    prisma.course.findMany({
+  // Courses - View: all authenticated, Create/Update/Delete: ADMIN, DEPARTMENT_AUTHORITY (only their dept)
+  .get("/api/courses", async ({ user }) => {
+    // All authenticated users can view
+    return prisma.course.findMany({
       orderBy: [{ department: { name: "asc" } }, { code: "asc" }],
       include: { department: true },
-    })
-  )
+    });
+  })
   .post(
     "/api/courses",
-    async ({ body }) => prisma.course.create({ data: body }),
+    async ({ body, user, set }) => {
+      const check = requireAuth(["ADMIN", "DEPARTMENT_AUTHORITY"])({ user, set });
+      if (check) return check;
+      // Department authority can only create courses for their department
+      if (user?.role === "DEPARTMENT_AUTHORITY" && user.departmentId !== body.departmentId) {
+        set.status = 403;
+        return { ok: false, error: "Sadece kendi bölümünüze ders ekleyebilirsiniz" };
+      }
+      return prisma.course.create({ data: body });
+    },
     {
       body: t.Object({
         code: t.String({ minLength: 1 }),
@@ -171,8 +296,23 @@ const app = new Elysia()
   )
   .put(
     "/api/courses/:id",
-    async ({ params, body }) =>
-      prisma.course.update({ where: { id: params.id }, data: body }),
+    async ({ params, body, user, set }) => {
+      const check = requireAuth(["ADMIN", "DEPARTMENT_AUTHORITY"])({ user, set });
+      if (check) return check;
+      // Check department access for update
+      if (user?.role === "DEPARTMENT_AUTHORITY") {
+        const course = await prisma.course.findUnique({ where: { id: params.id } });
+        if (!course || course.departmentId !== user.departmentId) {
+          set.status = 403;
+          return { ok: false, error: "Sadece kendi bölümünüzün derslerini düzenleyebilirsiniz" };
+        }
+        if (body.departmentId && body.departmentId !== user.departmentId) {
+          set.status = 403;
+          return { ok: false, error: "Ders başka bir bölüme taşınamaz" };
+        }
+      }
+      return prisma.course.update({ where: { id: params.id }, data: body });
+    },
     {
       body: t.Object({
         code: t.String({ minLength: 1 }),
@@ -182,23 +322,46 @@ const app = new Elysia()
       }),
     }
   )
-  .delete("/api/courses/:id", async ({ params }) =>
-    prisma.course.delete({ where: { id: params.id } })
-  )
+  .delete("/api/courses/:id", async ({ params, user, set }) => {
+    const check = requireAuth(["ADMIN", "DEPARTMENT_AUTHORITY"])({ user, set });
+    if (check) return check;
+    // Check department access for delete
+    if (user?.role === "DEPARTMENT_AUTHORITY") {
+      const course = await prisma.course.findUnique({ where: { id: params.id } });
+      if (!course || course.departmentId !== user.departmentId) {
+        set.status = 403;
+        return { ok: false, error: "Sadece kendi bölümünüzün derslerini silebilirsiniz" };
+      }
+    }
+    return prisma.course.delete({ where: { id: params.id } });
+  })
 
-  // Exam requests
-  .get("/api/exam-requests", async () =>
-    prisma.examRequest.findMany({
+  // Exam requests - View: all authenticated, Create/Update/Delete: ADMIN, DEPARTMENT_AUTHORITY
+  .get("/api/exam-requests", async ({ user }) => {
+    // All authenticated users can view
+    return prisma.examRequest.findMany({
       orderBy: { createdAt: "desc" },
       include: {
         course: { include: { department: true } },
         teacher: true,
       },
-    })
-  )
+    });
+  })
   .post(
     "/api/exam-requests",
-    async ({ body }) => prisma.examRequest.create({ data: body }),
+    async ({ body, user, set }) => {
+      const check = requireAuth(["ADMIN", "DEPARTMENT_AUTHORITY"])({ user, set });
+      if (check) return check;
+      // Department authority can only create exam requests for their department's courses
+      if (user?.role === "DEPARTMENT_AUTHORITY") {
+        const course = await prisma.course.findUnique({ where: { id: body.courseId } });
+        if (!course || course.departmentId !== user.departmentId) {
+          set.status = 403;
+          return { ok: false, error: "Sadece kendi bölümünüzün dersleri için sınav talebi oluşturabilirsiniz" };
+        }
+      }
+      return prisma.examRequest.create({ data: body });
+    },
     {
       body: t.Object({
         courseId: t.String({ minLength: 1 }),
@@ -210,8 +373,22 @@ const app = new Elysia()
   )
   .put(
     "/api/exam-requests/:id",
-    async ({ params, body }) =>
-      prisma.examRequest.update({ where: { id: params.id }, data: body }),
+    async ({ params, body, user, set }) => {
+      const check = requireAuth(["ADMIN", "DEPARTMENT_AUTHORITY"])({ user, set });
+      if (check) return check;
+      // Check department access for update
+      if (user?.role === "DEPARTMENT_AUTHORITY") {
+        const examRequest = await prisma.examRequest.findUnique({
+          where: { id: params.id },
+          include: { course: true },
+        });
+        if (!examRequest || examRequest.course.departmentId !== user.departmentId) {
+          set.status = 403;
+          return { ok: false, error: "Sadece kendi bölümünüzün sınav taleplerini düzenleyebilirsiniz" };
+        }
+      }
+      return prisma.examRequest.update({ where: { id: params.id }, data: body });
+    },
     {
       body: t.Object({
         courseId: t.String({ minLength: 1 }),
@@ -221,14 +398,346 @@ const app = new Elysia()
       }),
     }
   )
-  .delete("/api/exam-requests/:id", async ({ params }) =>
-    prisma.examRequest.delete({ where: { id: params.id } })
+  .delete("/api/exam-requests/:id", async ({ params, user, set }) => {
+    const check = requireAuth(["ADMIN", "DEPARTMENT_AUTHORITY"])({ user, set });
+    if (check) return check;
+    // Check department access for delete
+    if (user?.role === "DEPARTMENT_AUTHORITY") {
+      const examRequest = await prisma.examRequest.findUnique({
+        where: { id: params.id },
+        include: { course: true },
+      });
+      if (!examRequest || examRequest.course.departmentId !== user.departmentId) {
+        set.status = 403;
+        return { ok: false, error: "Sadece kendi bölümünüzün sınav taleplerini silebilirsiniz" };
+      }
+    }
+    return prisma.examRequest.delete({ where: { id: params.id } });
+  })
+
+  // Students - View: all authenticated, Create/Update/Delete: ADMIN, DEPARTMENT_AUTHORITY
+  .get("/api/students", async ({ user }) => {
+    // All authenticated users can view
+    return prisma.student.findMany({
+      orderBy: [{ department: { name: "asc" } }, { studentNumber: "asc" }],
+      include: { department: true },
+    });
+  })
+  .post(
+    "/api/students",
+    async ({ body, user, set }) => {
+      const check = requireAuth(["ADMIN", "DEPARTMENT_AUTHORITY"])({ user, set });
+      if (check) return check;
+      // Department authority can only create students for their department
+      if (user?.role === "DEPARTMENT_AUTHORITY" && user.departmentId !== body.departmentId) {
+        set.status = 403;
+        return { ok: false, error: "Sadece kendi bölümünüze öğrenci ekleyebilirsiniz" };
+      }
+      return prisma.student.create({ data: body });
+    },
+    {
+      body: t.Object({
+        studentNumber: t.String({ minLength: 1 }),
+        name: t.String({ minLength: 1 }),
+        departmentId: t.String({ minLength: 1 }),
+      }),
+    }
+  )
+  .put(
+    "/api/students/:id",
+    async ({ params, body, user, set }) => {
+      const check = requireAuth(["ADMIN", "DEPARTMENT_AUTHORITY"])({ user, set });
+      if (check) return check;
+      // Check department access for update
+      if (user?.role === "DEPARTMENT_AUTHORITY") {
+        const student = await prisma.student.findUnique({ where: { id: params.id } });
+        if (!student || student.departmentId !== user.departmentId) {
+          set.status = 403;
+          return { ok: false, error: "Sadece kendi bölümünüzün öğrencilerini düzenleyebilirsiniz" };
+        }
+        if (body.departmentId && body.departmentId !== user.departmentId) {
+          set.status = 403;
+          return { ok: false, error: "Öğrenci başka bir bölüme taşınamaz" };
+        }
+      }
+      return prisma.student.update({ where: { id: params.id }, data: body });
+    },
+    {
+      body: t.Object({
+        studentNumber: t.String({ minLength: 1 }),
+        name: t.String({ minLength: 1 }),
+        departmentId: t.String({ minLength: 1 }),
+      }),
+    }
+  )
+  .delete("/api/students/:id", async ({ params, user, set }) => {
+    const check = requireAuth(["ADMIN", "DEPARTMENT_AUTHORITY"])({ user, set });
+    if (check) return check;
+    // Check department access for delete
+    if (user?.role === "DEPARTMENT_AUTHORITY") {
+      const student = await prisma.student.findUnique({ where: { id: params.id } });
+      if (!student || student.departmentId !== user.departmentId) {
+        set.status = 403;
+        return { ok: false, error: "Sadece kendi bölümünüzün öğrencilerini silebilirsiniz" };
+      }
+    }
+    return prisma.student.delete({ where: { id: params.id } });
+  })
+
+  // Course Enrollments (Class Lists)
+  .get("/api/courses/:courseId/enrollments", async ({ params, user, set }) => {
+    if (!user) {
+      set.status = 401;
+      return { ok: false, error: "Giriş gerekli" };
+    }
+    const enrollments = await prisma.courseEnrollment.findMany({
+      where: { courseId: params.courseId },
+      include: {
+        student: { include: { department: true } },
+        course: { include: { department: true } },
+      },
+      orderBy: { student: { studentNumber: "asc" } },
+    });
+    return enrollments;
+  })
+  .post(
+    "/api/courses/:courseId/enrollments",
+    async ({ params, body, user, set }) => {
+      const check = requireAuth(["ADMIN", "DEPARTMENT_AUTHORITY"])({ user, set });
+      if (check) return check;
+      // Check if course belongs to user's department (for DEPARTMENT_AUTHORITY)
+      if (user?.role === "DEPARTMENT_AUTHORITY") {
+        const course = await prisma.course.findUnique({ where: { id: params.courseId } });
+        if (!course || course.departmentId !== user.departmentId) {
+          set.status = 403;
+          return { ok: false, error: "Sadece kendi bölümünüzün derslerine kayıt ekleyebilirsiniz" };
+        }
+      }
+      return prisma.courseEnrollment.create({
+        data: {
+          courseId: params.courseId,
+          studentId: body.studentId,
+          description: body.description || null,
+        },
+        include: {
+          student: { include: { department: true } },
+          course: { include: { department: true } },
+        },
+      });
+    },
+    {
+      body: t.Object({
+        studentId: t.String({ minLength: 1 }),
+        description: t.Optional(t.String()),
+      }),
+    }
+  )
+  .put(
+    "/api/enrollments/:id",
+    async ({ params, body, user, set }) => {
+      const check = requireAuth(["ADMIN", "DEPARTMENT_AUTHORITY"])({ user, set });
+      if (check) return check;
+      // Check department access
+      if (user?.role === "DEPARTMENT_AUTHORITY") {
+        const enrollment = await prisma.courseEnrollment.findUnique({
+          where: { id: params.id },
+          include: { course: true },
+        });
+        if (!enrollment || enrollment.course.departmentId !== user.departmentId) {
+          set.status = 403;
+          return { ok: false, error: "Sadece kendi bölümünüzün ders kayıtlarını düzenleyebilirsiniz" };
+        }
+      }
+      return prisma.courseEnrollment.update({
+        where: { id: params.id },
+        data: { description: body.description || null },
+        include: {
+          student: { include: { department: true } },
+          course: { include: { department: true } },
+        },
+      });
+    },
+    {
+      body: t.Object({
+        description: t.Optional(t.String()),
+      }),
+    }
+  )
+  .delete("/api/enrollments/:id", async ({ params, user, set }) => {
+    const check = requireAuth(["ADMIN", "DEPARTMENT_AUTHORITY"])({ user, set });
+    if (check) return check;
+    // Check department access
+    if (user?.role === "DEPARTMENT_AUTHORITY") {
+      const enrollment = await prisma.courseEnrollment.findUnique({
+        where: { id: params.id },
+        include: { course: true },
+      });
+      if (!enrollment || enrollment.course.departmentId !== user.departmentId) {
+        set.status = 403;
+        return { ok: false, error: "Sadece kendi bölümünüzün ders kayıtlarını silebilirsiniz" };
+      }
+    }
+    return prisma.courseEnrollment.delete({ where: { id: params.id } });
+  })
+  .post(
+    "/api/courses/:courseId/enrollments/import",
+    async ({ params, user, set, request }) => {
+      const check = requireAuth(["ADMIN", "DEPARTMENT_AUTHORITY"])({ user, set });
+      if (check) return check;
+
+      // Check if course belongs to user's department (for DEPARTMENT_AUTHORITY)
+      const course = await prisma.course.findUnique({
+        where: { id: params.courseId },
+        include: { department: true },
+      });
+      if (!course) {
+        set.status = 404;
+        return { ok: false, error: "Ders bulunamadı" };
+      }
+      if (user?.role === "DEPARTMENT_AUTHORITY" && course.departmentId !== user.departmentId) {
+        set.status = 403;
+        return { ok: false, error: "Sadece kendi bölümünüzün derslerine kayıt ekleyebilirsiniz" };
+      }
+
+      try {
+        // Parse multipart/form-data
+        const formData = await request.formData();
+        const file = formData.get("file") as File | null;
+        if (!file) {
+          set.status = 400;
+          return { ok: false, error: "Dosya gerekli" };
+        }
+
+        const arrayBuffer = await file.arrayBuffer();
+        const workbook = XLSX.read(arrayBuffer, { type: "array" });
+        const sheetName = workbook.SheetNames[0];
+        const worksheet = workbook.Sheets[sheetName];
+        const data = XLSX.utils.sheet_to_json(worksheet, { header: 1, defval: "" }) as any[][];
+
+        // Find header row (looking for: #, Bölüm, Öğrenci no, Adı Soyadı, Açıklama)
+        let headerRowIndex = -1;
+        for (let i = 0; i < Math.min(data.length, 10); i++) {
+          const row = data[i].map((cell: any) => String(cell).trim().toLowerCase());
+          if (
+            row.includes("#") &&
+            (row.includes("bölüm") || row.includes("bolum")) &&
+            (row.includes("öğrenci no") || row.includes("ogrenci no") || row.includes("öğrenci") || row.includes("ogrenci")) &&
+            (row.includes("adı soyadı") || row.includes("adi soyadi") || row.includes("ad soyad") || row.includes("name"))
+          ) {
+            headerRowIndex = i;
+            break;
+          }
+        }
+
+        if (headerRowIndex === -1) {
+          set.status = 400;
+          return { ok: false, error: "Excel formatı geçersiz. Lütfen doğru formatı kullanın (#, Bölüm, Öğrenci no, Adı Soyadı, Açıklama)" };
+        }
+
+        const headerRow = data[headerRowIndex].map((cell: any) => String(cell).trim());
+        const colIndex: Record<string, number> = {};
+        headerRow.forEach((val: string, idx: number) => {
+          const normalized = val.toLowerCase();
+          if (normalized === "#" || normalized === "numara") colIndex.num = idx;
+          if (normalized.includes("bölüm") || normalized.includes("bolum") || normalized.includes("depart")) colIndex.dept = idx;
+          if (normalized.includes("öğrenci no") || normalized.includes("ogrenci no") || (normalized.includes("öğrenci") && normalized.includes("no")) || (normalized.includes("ogrenci") && normalized.includes("no"))) colIndex.studentNo = idx;
+          if (normalized.includes("adı soyadı") || normalized.includes("adi soyadi") || normalized.includes("ad soyad") || normalized.includes("name")) colIndex.name = idx;
+          if (normalized.includes("açıklama") || normalized.includes("aciklama") || normalized.includes("note")) colIndex.desc = idx;
+        });
+
+        if (!colIndex.dept || !colIndex.studentNo || !colIndex.name) {
+          set.status = 400;
+          return { ok: false, error: "Eksik sütunlar. Bölüm, Öğrenci no ve Adı Soyadı sütunları gerekli" };
+        }
+
+        // Process rows
+        const results = { created: 0, updated: 0, errors: [] as string[] };
+        
+        await prisma.$transaction(async (tx) => {
+          for (let i = headerRowIndex + 1; i < data.length; i++) {
+            const row = data[i];
+            if (!row || row.every((cell: any) => !cell || String(cell).trim() === "")) continue;
+
+            const deptName = String(row[colIndex.dept] || "").trim();
+            const studentNo = String(row[colIndex.studentNo] || "").trim();
+            const studentName = String(row[colIndex.name] || "").trim();
+            const description = colIndex.desc !== undefined ? String(row[colIndex.desc] || "").trim() : null;
+
+            if (!deptName || !studentNo || !studentName) {
+              results.errors.push(`Satır ${i + 1}: Eksik bilgi`);
+              continue;
+            }
+
+            // Get or create department
+            let department = await tx.department.findUnique({ where: { name: deptName } });
+            if (!department) {
+              department = await tx.department.create({ data: { name: deptName } });
+            }
+
+            // Get or create student
+            let student = await tx.student.findUnique({ where: { studentNumber: studentNo } });
+            if (!student) {
+              student = await tx.student.create({
+                data: {
+                  studentNumber: studentNo,
+                  name: studentName,
+                  departmentId: department.id,
+                },
+              });
+              results.created++;
+            } else {
+              // Update student name and department if changed
+              if (student.name !== studentName || student.departmentId !== department.id) {
+                student = await tx.student.update({
+                  where: { id: student.id },
+                  data: {
+                    name: studentName,
+                    departmentId: department.id,
+                  },
+                });
+              }
+              results.updated++;
+            }
+
+            // Create or update enrollment
+            await tx.courseEnrollment.upsert({
+              where: {
+                courseId_studentId: {
+                  courseId: params.courseId,
+                  studentId: student.id,
+                },
+              },
+              update: {
+                description: description || null,
+              },
+              create: {
+                courseId: params.courseId,
+                studentId: student.id,
+                description: description || null,
+              },
+            });
+          }
+        });
+
+        return {
+          ok: true,
+          message: `${results.created + results.updated} öğrenci işlendi (${results.created} yeni, ${results.updated} güncellendi)`,
+          results,
+        };
+      } catch (error: any) {
+        console.error("Excel import error:", error);
+        set.status = 400;
+        return { ok: false, error: error.message || "Excel dosyası işlenirken hata oluştu" };
+      }
+    }
   )
 
-  // Generate schedule
+  // Generate schedule - ADMIN only
   .post(
     "/api/schedules/generate",
-    async ({ body, set }) => {
+    async ({ body, set, user }) => {
+      const check = requireAuth(["ADMIN"])({ user, set });
+      if (check) return check;
       const rooms = await prisma.room.findMany();
       const requests = await prisma.examRequest.findMany({
         include: {
@@ -324,7 +833,12 @@ const app = new Elysia()
       }),
     }
   )
-  .get("/api/schedules/latest", async ({ set }) => {
+  // Schedule views - All authenticated users can view
+  .get("/api/schedules/latest", async ({ set, user }) => {
+    if (!user) {
+      set.status = 401;
+      return { ok: false, error: "Giriş gerekli" };
+    }
     const s = await prisma.schedule.findFirst({
       orderBy: { createdAt: "desc" },
     });
@@ -334,7 +848,11 @@ const app = new Elysia()
     }
     return { ok: true, schedule: s };
   })
-  .get("/api/schedules/:id", async ({ params, set }) => {
+  .get("/api/schedules/:id", async ({ params, set, user }) => {
+    if (!user) {
+      set.status = 401;
+      return { ok: false, error: "Giriş gerekli" };
+    }
     const s = await prisma.schedule.findUnique({
       where: { id: params.id },
       include: {
@@ -354,10 +872,14 @@ const app = new Elysia()
     return { ok: true, schedule: s };
   })
 
-  // PDF exports
+  // PDF exports - All authenticated users can download
   .get(
     "/api/schedules/:id/pdf/department/:departmentId",
-    async ({ params, set }) => {
+    async ({ params, set, user }) => {
+      if (!user) {
+        set.status = 401;
+        return { ok: false, error: "Giriş gerekli" };
+      }
       const schedule = await prisma.schedule.findUnique({
         where: { id: params.id },
       });
@@ -430,7 +952,11 @@ const app = new Elysia()
   )
   .get(
     "/api/schedules/:id/pdf/room/:roomId",
-    async ({ params, set }) => {
+    async ({ params, set, user }) => {
+      if (!user) {
+        set.status = 401;
+        return { ok: false, error: "Giriş gerekli" };
+      }
       const schedule = await prisma.schedule.findUnique({
         where: { id: params.id },
       });

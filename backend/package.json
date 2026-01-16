@@ -8,7 +8,12 @@
     "start": "bun index.ts",
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate dev",
-    "prisma:studio": "prisma studio"
+    "prisma:studio": "prisma studio",
+    "prisma:seed": "bun prisma/seed.ts",
+    "create-admin": "bun scripts/create-admin.ts"
+  },
+  "prisma": {
+    "seed": "bun prisma/seed.ts"
   },
   "devDependencies": {
     "@types/bun": "latest"
@@ -23,6 +28,7 @@
     "elysia": "^1.4.21",
     "pdfkit": "^0.17.2",
     "prisma": "^6.0.0",
+    "xlsx": "^0.18.5",
     "zod": "^4.3.5"
   }
 }

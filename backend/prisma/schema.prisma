@@ -7,10 +7,31 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
+enum UserRole {
+  ADMIN
+  DEPARTMENT_AUTHORITY
+  INSTRUCTOR
+  STUDENT
+}
+
+model User {
+  id          String   @id @default(cuid())
+  email       String   @unique
+  password    String   // hashed
+  name        String
+  role        UserRole
+  departmentId String? // only for DEPARTMENT_AUTHORITY
+  department  Department? @relation(fields: [departmentId], references: [id], onDelete: SetNull)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}
+
 model Department {
   id      String   @id @default(cuid())
   name    String   @unique
   courses Course[]
+  users   User[]
+  students Student[]
 }
 
 model Course {
@@ -22,8 +43,35 @@ model Course {
   departmentId String
   examRequests ExamRequest[]
   examSessions ExamSession[]
+  enrollments CourseEnrollment[]
 
   @@unique([code, departmentId])
+}
+
+model Student {
+  id            String   @id @default(cuid())
+  studentNumber String   @unique
+  name          String
+  department    Department @relation(fields: [departmentId], references: [id], onDelete: Cascade)
+  departmentId  String
+  enrollments   CourseEnrollment[]
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+}
+
+model CourseEnrollment {
+  id          String   @id @default(cuid())
+  course      Course   @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  courseId    String
+  student     Student  @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  studentId   String
+  description String?  // e.g., "1. Tekrar. Devam almış"
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@unique([courseId, studentId])
+  @@index([courseId])
+  @@index([studentId])
 }
 
 model Room {

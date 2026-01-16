@@ -1,6 +1,6 @@
 <template>
   <div class="grid">
-    <div class="col-12 lg:col-4">
+    <div class="col-12 lg:col-4" v-if="canManageSchedule">
       <div class="app-card">
         <div class="text-2xl font-semibold mb-1">Takvim Oluştur</div>
         <div class="text-sm text-500 mb-3">
@@ -79,7 +79,7 @@
       </div>
     </div>
 
-    <div class="col-12 lg:col-8">
+    <div :class="canManageSchedule ? 'col-12 lg:col-8' : 'col-12'">
       <div class="app-card">
         <div class="flex justify-content-between align-items-center mb-3">
           <div>
@@ -109,6 +109,7 @@
 import { computed, onMounted, ref } from "vue";
 import { api, downloadBlob } from "../api";
 import { useToast } from "primevue/usetoast";
+import { canManageSchedule } from "../store/auth";
 
 import Button from "primevue/button";
 import InputText from "primevue/inputtext";
